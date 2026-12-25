@@ -1987,6 +1987,7 @@ const firebaseConfig = {
 };
 
 let fbAuth = null, fbDb = null, currentUser = null;
+let _authResolved = false; // ログイン状態の確認が終わったか
 
 try {
   firebase.initializeApp(firebaseConfig);
@@ -1994,23 +1995,25 @@ try {
   fbDb = firebase.firestore();
 
   fbAuth.onAuthStateChanged(async (user) => {
+    _authResolved = true;
     currentUser = user;
     updateAuthUI();
     if (user) {
-      await loadFromCloud();   // 初回：一度だけ取得（ローカルより新しければ適用）
-      startRealtimeSync();     // 以降：リアルタイムで他デバイスの変更を受信
-      // ログイン時に未sync保存データがあれば自動再試行
-      if (_pendingCloudSave) {
-        console.log('Retrying pending cloud save after login...');
-        await saveToCloud();
-      }
+      hideSaveErrorBanner();
+      await syncWithCloud({ initial: true }); // 最新を取得し、以降はリアルタイムで受信
     } else {
       stopRealtimeSync();
+      showLoginBanner();
     }
   });
 } catch(e) {
   console.warn('Firebase init failed:', e);
 }
+
+// ログイン状態の確認が終わらない（Firebaseの読み込み失敗など）ときも黙って古いデータを見せない
+setTimeout(() => {
+  if (!_authResolved) showSaveErrorBanner('⚠️ クラウドに接続できていません。表示中のデータは古い可能性があります', null, ['🔄 再読み込み', 'location.reload()']);
+}, 15000);
 
 // ── リアルタイム同期 ──────────────────────────────
 let _unsubSnapshot = null;
@@ -2024,17 +2027,10 @@ function startRealtimeSync() {
       if (doc.metadata && doc.metadata.hasPendingWrites) return; // 自分の書き込み中の通知
       const cloud = doc.data();
       // クラウドデータが空/不正なら適用しない（空データ上書き防止）
-      if (!cloud || !cloud.settings || !cloud.months) return;
-      const cloudHasData = Object.values(cloud.months).some(m =>
-        (m.expenses    && m.expenses.length    > 0) ||
-        (m.incomes     && m.incomes.length     > 0) ||
-        (m.withdrawals && m.withdrawals.length > 0) ||
-        (m.mfRecords   && m.mfRecords.length   > 0)
-      );
-      if (!cloudHasData) return; // クラウドが空なら無視
+      if (!cloud || !cloud.settings || !hasRealData(cloud)) return;
       const cloudTs = cloud._savedAt || 0;
-      // 自分の保存の通知・同期済みのデータは無視（端末間の時計ずれに左右されないよう大小比較はしない）
-      if (cloudTs === (D._savedAt || 0) || _ownWrites.has(cloudTs) || cloudTs === getSyncBase()) return;
+      // 自分の保存の通知・確認済みのデータは無視（端末間の時計ずれに左右されないよう大小比較はしない）
+      if (cloudTs === (D._savedAt || 0) || _ownWrites.has(cloudTs) || _seenCloudTs.has(cloudTs) || cloudTs === getSyncBase()) return;
       // この端末に未送信の変更がある → 黙って上書きせず利用者に選んでもらう
       if (isSyncDirty()) { resolveSyncConflict(cloud); return; }
       // 別デバイスからの更新を適用
@@ -2042,6 +2038,8 @@ function startRealtimeSync() {
       showSyncToast('☁️ 他のデバイスのデータを同期しました');
     }, err => {
       console.warn('Realtime sync error:', err);
+      _unsubSnapshot = null; // エラー後はリスナーが止まっている
+      if (currentUser) showSaveErrorBanner('⚠️ 他の端末の変更を受信できていません', err);
     });
 }
 
@@ -2064,20 +2062,29 @@ const SYNC_BASE_KEY  = 'kakeibo_sync_base';
 const SYNC_DIRTY_KEY = 'kakeibo_sync_dirty';
 const DISCARDED_KEY  = 'kakeibo_discarded_backup';
 const _ownWrites = new Set(); // この端末が書き込んだ _savedAt（自分の保存通知を見分ける）
-function getSyncBase() {
-  try { const v = localStorage.getItem(SYNC_BASE_KEY); return v === null ? null : Number(v); } catch(e) { return null; }
+const _seenCloudTs = new Set(); // 確認済みのクラウド _savedAt（遅れて届いた古い通知で巻き戻らないように）
+// 判定にはこのタブの値を使う（別のタブが更新した localStorage を見ると、古いままのこのタブを最新と誤判定するため）
+let _syncBase  = (() => { try { const v = localStorage.getItem(SYNC_BASE_KEY); return v === null ? null : Number(v); } catch(e) { return null; } })();
+let _syncDirty = (() => { try { return localStorage.getItem(SYNC_DIRTY_KEY) === '1'; } catch(e) { return false; } })();
+function persistSyncState() {
+  try {
+    if (_syncBase !== null) localStorage.setItem(SYNC_BASE_KEY, String(_syncBase));
+    localStorage.setItem(SYNC_DIRTY_KEY, _syncDirty ? '1' : '0');
+  } catch(e){}
 }
-function setSyncBase(ts) { try { localStorage.setItem(SYNC_BASE_KEY, String(ts || 0)); } catch(e){} }
-function isSyncDirty() { try { return localStorage.getItem(SYNC_DIRTY_KEY) === '1'; } catch(e) { return false; } }
-function setSyncDirty(v) { try { localStorage.setItem(SYNC_DIRTY_KEY, v ? '1' : '0'); } catch(e){} }
+function getSyncBase() { return _syncBase; }
+function setSyncBase(ts) { _syncBase = ts || 0; _seenCloudTs.add(_syncBase); persistSyncState(); }
+function isSyncDirty() { return _syncDirty; }
+function setSyncDirty(v) { _syncDirty = !!v; persistSyncState(); }
 
 // クラウドのデータをこの端末に適用
+let _applyGen = 0; // 適用した回数（保存中にデータが入れ替わったことの検知用）
 function applyCloudData(cloud) {
+  _applyGen++;
   D = cloud;
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(D)); } catch(e){}
   setSyncBase(cloud._savedAt || 0);
   setSyncDirty(false);
-  _pendingCloudSave = false;
   runMigrations();
   generateRecurring(curMonth);
   generateRecurringTeki3(curMonth);
@@ -2105,7 +2112,8 @@ function keepDiscardedBackup(data, label) {
 }
 
 // クラウドとこの端末の両方に変更がある（または同期履歴がない）ときは利用者に選んでもらう
-async function resolveSyncConflict(cloud) {
+// 戻り値: 'applied'（クラウドを採用） | 'kept'（この端末を採用して送信）
+function resolveSyncConflict(cloud) {
   const useCloud = confirm(
     'クラウドとこの端末で家計簿のデータが食い違っています。\n\n' +
     '【クラウド】\n' + dataSummary(cloud) + '\n\n' +
@@ -2118,50 +2126,92 @@ async function resolveSyncConflict(cloud) {
     keepDiscardedBackup(D, 'この端末');
     applyCloudData(cloud);
     showSyncToast('☁️ クラウドのデータを適用しました');
-  } else {
-    keepDiscardedBackup(cloud, 'クラウド');
-    save(); // _savedAt を更新してクラウドを上書き（他の端末にも反映される）
-    renderScreen();
+    return 'applied';
   }
+  keepDiscardedBackup(cloud, 'クラウド');
+  setSyncBase(cloud._savedAt || 0); // このクラウドは確認済み（上書きしてよい）
+  save(); // _savedAt を更新してクラウドを上書き（他の端末にも反映される）
+  renderScreen();
+  return 'kept';
 }
 
-let _pendingCloudSave = false; // 保存失敗データが未sync状態か
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('タイムアウト'), { code: 'timeout' })), ms);
+  })]).finally(() => clearTimeout(timer));
+}
 
-async function saveToCloud() {
+// 保存は1件ずつ順番に行う（保存中に次の変更があれば、終わってから最新の内容を送る）
+let _saveRunning = null, _saveAgain = false;
+function saveToCloud() {
+  if (_saveRunning) { _saveAgain = true; return _saveRunning; }
+  _saveRunning = (async () => {
+    let ok;
+    do { _saveAgain = false; ok = await pushToCloud(); } while (_saveAgain);
+    return ok;
+  })().finally(() => { _saveRunning = null; });
+  return _saveRunning;
+}
+
+// クラウドがこの端末の知らない内容に変わっているか
+function isUnseenCloud(cloud) {
+  if (!hasRealData(cloud)) return false;
+  const ts = cloud._savedAt || 0;
+  return ts !== getSyncBase() && ts !== (D._savedAt || 0) && !_ownWrites.has(ts);
+}
+
+// 書き込む直前にクラウドを確認し、他の端末の変更があれば上書きせず利用者に選んでもらう
+// 戻り値: 成功 true / 失敗 false
+async function pushToCloud() {
   if (!currentUser || !fbDb) {
-    showSaveErrorBanner('⚠️ 未ログインのため、クラウドに保存できていません', null);
-    return;
+    showLoginBanner('⚠️ 未ログインのため、クラウドに保存できていません');
+    return false;
   }
-  // データサイズ確認（Firestoreは1ドキュメント1MB上限）
   let payload;
   try {
     payload = JSON.parse(JSON.stringify(D));
   } catch(e) {
     showSaveErrorBanner('❌ データのシリアライズに失敗しました', e);
-    return;
+    return false;
   }
+  const ts  = payload._savedAt || 0;
+  const gen = _applyGen;
+  const ref = fbDb.collection('users').doc(currentUser.uid);
   try {
-    _ownWrites.add(payload._savedAt || 0);
-    await fbDb.collection('users').doc(currentUser.uid).set(payload);
-    _pendingCloudSave = false;
-    setSyncBase(payload._savedAt || 0);
-    if ((D._savedAt || 0) === (payload._savedAt || 0)) setSyncDirty(false);
+    const res = await withTimeout(fbDb.runTransaction(async tx => {
+      const snap = await tx.get(ref);
+      // 待っている間に新しい保存やクラウド適用があった → この内容は送らない
+      if (gen !== _applyGen || (D._savedAt || 0) !== ts) return { stale: true };
+      const cloud = snap.exists ? snap.data() : null;
+      if (isUnseenCloud(cloud)) return { conflict: cloud };
+      _ownWrites.add(ts);
+      tx.set(ref, payload);
+      return {};
+    }), 30000);
+    if (res.stale) return true;
+    if (res.conflict) { resolveSyncConflict(res.conflict); return true; }
+    if (gen === _applyGen) setSyncBase(ts);
+    if ((D._savedAt || 0) === ts) setSyncDirty(false);
     updateLastSyncLabel(); // 保存成功時に最終同期時刻を更新
     hideSaveErrorBanner();
+    return true;
   } catch(e) {
+    // 未送信フラグ（dirty）が残るので、次の同期時に自動で再送される
     console.error('Cloud save failed:', e);
-    _pendingCloudSave = true;
     // エラーコードを判別してわかりやすいメッセージに
     let msg = 'クラウド保存に失敗しました';
     if (e.code === 'permission-denied') msg = 'クラウド保存に失敗しました（権限エラー: Firestoreのセキュリティルールを確認してください）';
-    else if (e.code === 'unavailable' || e.code === 'resource-exhausted') msg = 'クラウド保存に失敗しました（サーバー一時エラー）';
+    else if (e.code === 'unavailable' || e.code === 'timeout') msg = 'クラウドに保存できていません（通信エラー）。通信が戻ると自動で再送します';
+    else if (e.code === 'resource-exhausted') msg = 'クラウド保存に失敗しました（サーバー一時エラー）';
     else if (e.message) msg += `（${e.code || e.message}）`;
     showSaveErrorBanner('❌ ' + msg, e);
+    return false;
   }
 }
 
 // 保存エラーバナー（画面上部に固定表示 + 再試行ボタン）
-function showSaveErrorBanner(msg, err) {
+function showSaveErrorBanner(msg, err, action = ['🔄 再試行', 'syncNow()']) {
   let banner = document.getElementById('save-error-banner');
   if (!banner) {
     banner = document.createElement('div');
@@ -2171,10 +2221,14 @@ function showSaveErrorBanner(msg, err) {
   }
   banner.innerHTML = `
     <span style="flex:1;">${msg}</span>
-    <button onclick="saveToCloud()" style="background:rgba(255,255,255,0.25);border:none;color:#fff;font-weight:700;font-size:12px;padding:4px 10px;border-radius:8px;cursor:pointer;white-space:nowrap;">🔄 再試行</button>
+    <button onclick="${action[1]}" style="background:rgba(255,255,255,0.25);border:none;color:#fff;font-weight:700;font-size:12px;padding:4px 10px;border-radius:8px;cursor:pointer;white-space:nowrap;">${action[0]}</button>
     <button onclick="hideSaveErrorBanner()" style="background:none;border:none;color:#fff;font-size:16px;cursor:pointer;padding:0 4px;">✕</button>`;
   banner.style.display = 'flex';
   if (err) console.error('[Save Error Detail]', err);
+}
+
+function showLoginBanner(msg = '⚠️ ログインしていません。表示中のデータは古い可能性があります') {
+  showSaveErrorBanner(msg, null, ['ログイン', 'signInGoogle()']);
 }
 
 function hideSaveErrorBanner() {
@@ -2190,10 +2244,10 @@ function showErrorToast(msg) {
   setTimeout(() => t.remove(), 5000);
 }
 
-// ローカルデータに実質的なデータがあるか判定（空データ上書き防止用）
-function hasLocalData() {
-  if (!D || !D.months) return false;
-  return Object.values(D.months).some(m =>
+// 実質的なデータがあるか判定（空データ上書き防止用）
+function hasRealData(d) {
+  if (!d || !d.months) return false;
+  return Object.values(d.months).some(m =>
     (m.expenses    && m.expenses.length    > 0) ||
     (m.incomes     && m.incomes.length     > 0) ||
     (m.withdrawals && m.withdrawals.length > 0) ||
@@ -2201,37 +2255,85 @@ function hasLocalData() {
   );
 }
 
-async function loadFromCloud() {
-  if (!currentUser || !fbDb) return;
+// ── クラウドの最新データを取得して突き合わせる（起動時・復帰時・「今すぐ同期」で共通）──
+// 戻り値: 'applied'（クラウドを適用） | 'uploaded'（この端末の変更を送信） | 'same' | 'kept' | null（未ログイン・失敗）
+let _syncPromise = null, _lastSyncAt = 0;
+function syncWithCloud(opts = {}) {
+  if (!_syncPromise) _syncPromise = doSyncWithCloud(opts).finally(() => { _syncPromise = null; });
+  return _syncPromise;
+}
+
+async function doSyncWithCloud({ initial = false }) {
+  if (!currentUser || !fbDb) { showLoginBanner(); return null; }
+  stopRealtimeSync();
   try {
-    const doc = await fbDb.collection('users').doc(currentUser.uid).get();
-    if (!doc.exists) {
-      // クラウドにドキュメントなし → ローカルデータがあれば作成
-      if (hasLocalData()) await saveToCloud();
-      return;
+    let doc;
+    for (let attempt = 1; !doc; attempt++) {
+      try {
+        // スリープ復帰後は古い接続が切れたまま残ることがあるので、つなぎ直してから取得する
+        if (!initial || attempt > 1) await withTimeout(fbDb.disableNetwork().then(() => fbDb.enableNetwork()), 5000);
+        doc = await withTimeout(fbDb.collection('users').doc(currentUser.uid).get({ source: 'server' }), attempt === 1 ? 10000 : 20000);
+      } catch(e) {
+        if (attempt >= 2 || !currentUser) throw e;
+        await new Promise(r => setTimeout(r, 1500));
+      }
     }
-    const cloud = doc.data();
-    if (!cloud || !cloud.settings || !cloud.months) return;
-    const localTs = D._savedAt || 0;
-    const cloudTs = cloud._savedAt || 0;
-    const base  = getSyncBase();
-    const dirty = isSyncDirty();
-
-    // ローカルが空 or 同じデータ → クラウドを適用
-    if (!hasLocalData() || cloudTs === localTs) { applyCloudData(cloud); return; }
-
-    if (base !== null) {
-      // この端末に未送信の変更がない → クラウドが正（この端末のデータは古いキャッシュ）
-      if (!dirty) { applyCloudData(cloud); return; }
-      // クラウドは前回同期から変わっていない → この端末の変更を送る
-      if (cloudTs === base) { await saveToCloud(); renderScreen(); return; }
-    }
-    // 両方で変更あり、または同期履歴がなくデータが異なる → 利用者に選んでもらう
-    await resolveSyncConflict(cloud);
+    const result = await reconcileCloud(doc.exists ? doc.data() : null, initial);
+    if (result) { _lastSyncAt = Date.now(); if (result !== 'kept') hideSaveErrorBanner(); }
+    return result;
   } catch(e) {
     console.warn('Cloud load failed:', e);
+    if (currentUser) showSaveErrorBanner('⚠️ 最新データを取得できませんでした。表示中のデータは古い可能性があります', e);
+    return null;
+  } finally {
+    startRealtimeSync();
   }
 }
+
+async function reconcileCloud(cloud, initial) {
+  const upload = async () => (await saveToCloud()) ? 'uploaded' : null;
+  if (!cloud) return hasRealData(D) ? upload() : 'same'; // クラウドにドキュメントなし → ローカルデータがあれば作成
+  if (!cloud.settings || !cloud.months) throw new Error('クラウドのデータ形式が不正です');
+  const cloudTs = cloud._savedAt || 0;
+  const base    = getSyncBase();
+
+  if (!hasRealData(D)) { applyCloudData(cloud); return 'applied'; }
+  if (!hasRealData(cloud)) return resolveSyncConflict(cloud); // クラウドだけ空 → 黙って空にしない
+  if (cloudTs === (D._savedAt || 0)) {
+    if (initial) applyCloudData(cloud);
+    else { setSyncBase(cloudTs); setSyncDirty(false); updateLastSyncLabel(); }
+    return 'same';
+  }
+  if (base !== null) {
+    // この端末に未送信の変更がない → クラウドが正（この端末のデータは古いキャッシュ）
+    if (!isSyncDirty()) { applyCloudData(cloud); return 'applied'; }
+    // クラウドは前回同期から変わっていない → この端末の変更を送る
+    if (cloudTs === base || _ownWrites.has(cloudTs)) return upload();
+  }
+  // 両方で変更あり、または同期履歴がなくデータが異なる → 利用者に選んでもらう
+  return resolveSyncConflict(cloud);
+}
+
+// 「今すぐ同期」「再試行」ボタン
+async function syncNow() {
+  const msg = {
+    applied:  '☁️ 最新のデータを読み込みました',
+    uploaded: '☁️ この端末の変更を送信しました',
+    same:     '☁️ 最新の状態です',
+  }[await syncWithCloud()];
+  if (msg) showSyncToast(msg);
+}
+
+// ── アプリに戻ったとき・通信が復帰したときに最新データを取り直す ──
+function syncOnResume(force) {
+  if (document.visibilityState !== 'visible' || !_authResolved) return;
+  if (!currentUser) { showLoginBanner(); return; }
+  if (!force && Date.now() - _lastSyncAt < 5000) return; // 直前に同期済み
+  syncWithCloud().then(r => { if (r === 'applied') showSyncToast('☁️ 最新のデータを読み込みました'); });
+}
+document.addEventListener('visibilitychange', () => syncOnResume(false));
+window.addEventListener('pageshow', e => { if (e.persisted) syncOnResume(false); });
+window.addEventListener('online', () => syncOnResume(true));
 
 function signInGoogle() {
   if (!fbAuth) { alert('Firebase の初期化に失敗しています'); return; }
@@ -2286,7 +2388,7 @@ function updateAuthUI() {
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;padding-bottom:4px;">
           <div style="font-size:11px;color:var(--sub);" id="last-sync-label">最終同期: 確認中...</div>
-          <button onclick="saveToCloud().then(()=>showSyncToast('☁️ 同期しました'))"
+          <button onclick="syncNow()"
             style="font-size:11px;color:var(--primary);background:none;border:1px solid var(--primary);border-radius:6px;padding:3px 8px;cursor:pointer;">
             🔄 今すぐ同期
           </button>
