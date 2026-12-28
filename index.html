@@ -2789,6 +2789,7 @@ function archiveBefore(start) {
     }
   };
   Object.keys(next.months).forEach(mk => { if (mk < start) delete next.months[mk]; });
+  Object.keys(next.mfData || {}).forEach(y => { if (y < start.slice(0, 4)) delete next.mfData[y]; }); // 旧仕様のデータも同じ範囲で消す
   D = next;
   if (balanceSnapshot(start) !== before) { D = original; return false; }
   leaveArchivedMonth();
