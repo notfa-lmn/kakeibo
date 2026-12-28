@@ -978,6 +978,8 @@
     <button class="month-nav-btn" onclick="navMonth(1)">›</button>
   </div>
 
+  <div id="archive-notice"></div>
+
   <!-- Bank balance -->
   <div class="bank-card">
     <div onclick="openBankDetail()" style="cursor:pointer;">
@@ -1268,6 +1270,7 @@
         </button>
         <input type="file" id="import-file" accept=".json" style="display:none;" onchange="importData(event)">
         <div id="discarded-backup-area"></div>
+        <div id="data-size-area" style="border-top:0.5px solid var(--sep);padding-top:12px;margin-top:4px;"></div>
         <div id="import-msg" style="font-size:12px; text-align:center; min-height:16px;"></div>
       </div>
     </div>
@@ -2523,8 +2526,7 @@ function defaultData() {
       breakdowns: { '特別費': [], '敵３': [] },
       expenseCats: JSON.parse(JSON.stringify(DEFAULT_EXPENSE_CATS))
     },
-    months: {},
-    mfData: {}
+    months: {}
   };
 }
 
@@ -2607,9 +2609,24 @@ function initExpenseCats() {
   }
 }
 
+// 旧仕様の年間MFデータ（mfData）はどの画面でも使っていないので削除する。
+// 念のため、同じ明細が各月の mfRecords にすべてそろっている場合だけ消す
+function dropLegacyMfData() {
+  if (!D.mfData) return;
+  const key = r => [r.date, r.name, r.amount, r.cat1, r.cat2, r.institution].join('|');
+  const have = new Set();
+  Object.values(D.months || {}).forEach(m => (m.mfRecords || []).forEach(r => have.add(key(r))));
+  const missing = Object.values(D.mfData).some(y => ((y && y.records) || []).some(r => !have.has(key(r))));
+  if (missing) return;
+  delete D.mfData;
+  saveLocalOnly();
+}
+
 // データ形式のマイグレーション一式（起動時・クラウド適用時・インポート時）
 // ※タイムスタンプを更新しない。古い端末のデータが「新しい」と誤判定されてクラウドを上書きするのを防ぐ
 function runMigrations() {
+  dropLegacyMfData();
+  leaveArchivedMonth();
   migratePaymentGroups();
   migrateNmAdj();
   initBreakdowns();
@@ -2638,7 +2655,7 @@ async function saveAndWait() {
   D._savedAt = Date.now();
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(D)); } catch(e){}
   setSyncDirty(true);
-  await saveToCloud();
+  return saveToCloud();
 }
 
 function mdata(key) {
@@ -2699,6 +2716,169 @@ function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').re
 // ═══════════════════════════════════════════════════
 //  CALCULATIONS
 // ═══════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════
+//  保存範囲（今年と前年の2年分）と、古い月の整理
+// ═══════════════════════════════════════════════════
+// 保存範囲より古い月は丸ごと削除し、その時点の繰越だけを D.archive に残す。
+//  D.archive = { start:'2026-01', at, open:{ budget:{種別:円}, bucket:{種別:{バケツ:円}}, company, credit, nm:{種別:円} } }
+//  start：残っている最初の月。open：start の月に繰り越される金額
+const KEEP_YEARS = 2;
+const DOC_LIMIT  = 1048576; // Firestore の1ドキュメントの上限（バイト）
+function retentionStart() { return `${new Date().getFullYear() - (KEEP_YEARS - 1)}-01`; }
+function archiveStart()   { return (D.archive && D.archive.start) || ''; }
+function isArchived(mk)   { return mk < archiveStart(); }
+function openingAt(mk)    { return archiveStart() && mk === archiveStart() ? (D.archive.open || {}) : null; }
+function monthsToArchive() { return Object.keys(D.months || {}).filter(mk => mk < retentionStart()).sort(); }
+
+// ── 前月から mk の月に繰り越される金額（前月が整理済みなら記録しておいた値を使う）──
+// ※ mdata() だと空の月を作ってしまうため D.months を直接参照する
+function carriedBudget(mk, cat) {
+  const o = openingAt(mk);
+  if (o) return (o.budget || {})[cat] || 0;
+  return D.months[prevMk(mk)] ? displayBudgetBalance(prevMk(mk), cat) : 0;
+}
+function carriedBucket(mk, cat, bdName) {
+  const o = openingAt(mk);
+  if (o) return ((o.bucket || {})[cat] || {})[bdName] || 0;
+  return D.months[prevMk(mk)] ? bucketDisplayBalance(prevMk(mk), cat, bdName) : 0;
+}
+function carriedCompany(mk) {
+  const o = openingAt(mk);
+  if (o) return o.company || 0;
+  return D.months[prevMk(mk)] ? companyBalance(prevMk(mk)) : 0;
+}
+function carriedCredit(mk) {
+  const o = openingAt(mk);
+  if (o) return o.credit || 0;
+  const prev = D.months[prevMk(mk)];
+  return prev ? (prev.expenses||[]).filter(e => !e.noCc).reduce((s,e) => s + (e.amount||0), 0) : 0;
+}
+function carriedNm(mk) {
+  const o = openingAt(mk);
+  if (o) return { ...(o.nm || {}) };
+  const sums = {};
+  ((D.months[prevMk(mk)] || {}).expenses || []).forEach(e => {
+    if (e.nmType && NM_ADJ_CATS.has(e.nmType) && e.nmAmt > 0) sums[e.nmType] = (sums[e.nmType] || 0) + e.nmAmt;
+  });
+  return sums;
+}
+
+// 残す月の残高一式（整理の前後で1円も変わっていないことの確認用）
+function balanceSnapshot(fromMk) {
+  return JSON.stringify(Object.keys(D.months).filter(mk => mk >= fromMk).sort().map(mk => [
+    mk, bankBalance(mk), companyBalance(mk), effectivePrevCredit(mk),
+    CATS.map(c => [budgetBalance(mk, c), displayBudgetBalance(mk, c)]),
+    BREAKDOWN_CATS.map(c => [...getBreakdownItems(c).map(it => bucketDisplayBalance(mk, c, it.name)), unallocatedBreakdownBalance(mk, c)]),
+    [...NM_ADJ_CATS].map(c => carriedNm(mk)[c] || 0)
+  ]));
+}
+
+// start より前の月を削除する。残高が変わってしまう場合は元に戻して false を返す
+function archiveBefore(start) {
+  const before = balanceSnapshot(start);
+  const original = D;
+  const next = JSON.parse(JSON.stringify(D));
+  next.archive = {
+    start, at: Date.now(),
+    open: {
+      budget: Object.fromEntries([...CARRYOVER_CATS].map(c => [c, carriedBudget(start, c)])),
+      bucket: Object.fromEntries(BREAKDOWN_CATS.map(c => [c, Object.fromEntries(getBreakdownItems(c).map(it => [it.name, carriedBucket(start, c, it.name)]))])),
+      company: carriedCompany(start),
+      credit:  carriedCredit(start),
+      nm:      carriedNm(start),
+    }
+  };
+  Object.keys(next.months).forEach(mk => { if (mk < start) delete next.months[mk]; });
+  D = next;
+  if (balanceSnapshot(start) !== before) { D = original; return false; }
+  leaveArchivedMonth();
+  return true;
+}
+
+// 整理済みの月を表示したままだと、その月が空の状態で作り直されてしまうので今月に戻す
+function leaveArchivedMonth() {
+  if (isArchived(curMonth)) curMonth = todayMonthKey();
+  if (isArchived(`${curYear}-12`)) curYear = new Date().getFullYear();
+}
+function blockArchived(mk) {
+  if (!isArchived(mk)) return false;
+  alert(`${monthLabel(prevMk(archiveStart()))}以前は整理済みのため、登録できません。\n（保存範囲：今年と前年の2年分）`);
+  return true;
+}
+
+async function archiveOldMonths() {
+  if (!currentUser) { showLoginBanner('⚠️ 整理の前にログインしてください'); return; }
+  if (!(await syncWithCloud())) { alert('クラウドの最新データを確認できなかったため、整理を中止しました。\n通信を確認してから、もう一度お試しください。'); return; }
+  const targets = monthsToArchive();
+  if (!targets.length) { renderScreen(); return; }
+  const start = retentionStart();
+  const count = key => targets.reduce((s, mk) => s + ((D.months[mk] || {})[key] || []).length, 0);
+  const range = `${monthLabel(targets[0])}〜${monthLabel(targets[targets.length - 1])}`;
+  if (!confirm(
+    `${range}のデータを、合計も含めてアプリから削除します。\n\n` +
+    `・支出 ${count('expenses')}件\n・収入 ${count('incomes')}件\n・分析用の手入力 ${count('anlEntries')}件\n・マネーフォワード明細 ${count('mfRecords')}件\n\n` +
+    `${monthLabel(start)}以降の明細と残高は変わりません。\n先に、全データのバックアップファイルを保存します。続けますか？`
+  )) return;
+  const savedAt = D._savedAt;
+  if (!downloadJson(D, 'kakeibo_backup_整理前')) return;
+  await new Promise(res => setTimeout(res, 1500)); // ダウンロードが始まるのを待つ
+  if (!confirm(
+    'バックアップファイル「kakeibo_backup_整理前_….json」は保存されましたか？\n\n' +
+    `OK：${range}のデータを削除（元に戻すにはこのファイルが必要です）\nキャンセル：削除せずに中止`
+  )) return;
+  if (D._savedAt !== savedAt) { alert('確認中にデータが更新されたため、整理を中止しました。もう一度お試しください。'); return; }
+  const sizeBefore = docSize(D);
+  if (!archiveBefore(start)) { alert('整理すると残高が変わってしまうため、中止しました。データは元のままです。'); return; }
+  const ok = await saveAndWait();
+  renderScreen();
+  if (ok) showSyncToast(`🗂 整理しました（${fmtKB(sizeBefore)} → ${fmtKB(docSize(D))}）`);
+}
+
+// ── データ量（Firestore の計算方法に合わせた概算）──
+function docSize(v) {
+  const len = s => new TextEncoder().encode(s).length;
+  const size = x => x === null || typeof x === 'boolean' ? 1
+    : typeof x === 'number' ? 8
+    : typeof x === 'string' ? len(x) + 1
+    : Array.isArray(x) ? x.reduce((s, y) => s + size(y), 0)
+    : x === undefined ? 0
+    : Object.entries(x).reduce((s, [k, y]) => s + len(k) + 1 + size(y), 0);
+  return size(v);
+}
+function fmtKB(n) { return Math.round(n / 1000).toLocaleString('ja-JP') + 'KB'; }
+
+function renderDataSizeArea() {
+  const el = document.getElementById('data-size-area');
+  if (!el) return;
+  const size = docSize(D), pct = Math.min(100, Math.round(size / DOC_LIMIT * 100));
+  const color = pct >= 90 ? 'var(--danger)' : pct >= 75 ? 'var(--warning, #ff9f0a)' : 'var(--success)';
+  const targets = monthsToArchive();
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;font-size:13px;">
+      <span>データ量</span><span style="font-weight:600;">${fmtKB(size)} / ${fmtKB(DOC_LIMIT)}（${pct}%）</span>
+    </div>
+    <div style="height:6px;border-radius:3px;background:var(--fill);overflow:hidden;margin:6px 0;"><div style="height:100%;width:${pct}%;background:${color};"></div></div>
+    <div style="font-size:11px;color:var(--sub);line-height:1.6;">保存範囲：今年と前年の2年分（${monthLabel(retentionStart())}〜）。それより古い月は、毎年1月に整理の案内が出ます。</div>
+    ${targets.length ? `<button class="btn btn-s" style="padding:12px;font-size:14px;margin-top:8px;width:100%;" onclick="archiveOldMonths()">🗂 ${monthLabel(targets[targets.length - 1])}以前を整理する</button>` : ''}`;
+}
+
+let _archiveNoticeHidden = false;
+function renderArchiveNotice() {
+  const el = document.getElementById('archive-notice');
+  if (!el) return;
+  const targets = monthsToArchive();
+  if (!targets.length || _archiveNoticeHidden) { el.innerHTML = ''; return; }
+  el.innerHTML = `
+    <div class="card" style="margin:12px 16px 0;">
+      <div style="font-size:14px;font-weight:600;">🗂 ${monthLabel(targets[targets.length - 1])}以前のデータが保存範囲（2年分）を過ぎました</div>
+      <div style="font-size:12px;color:var(--sub);margin:4px 0 10px;line-height:1.6;">バックアップを保存してから削除します。残高は変わりません。PCでの操作がおすすめです。</div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-s" style="flex:1;padding:10px;font-size:13px;" onclick="archiveOldMonths()">整理する</button>
+        <button class="btn btn-s" style="flex:1;padding:10px;font-size:13px;" onclick="_archiveNoticeHidden=true;renderArchiveNotice()">あとで</button>
+      </div>
+    </div>`;
+}
+
 // 当月の出金（楽天銀行からの引き出し）合計：カテゴリ別
 function withdrawalSum(mk, cat) {
   return (mdata(mk).withdrawals||[])
@@ -2714,12 +2894,9 @@ function budgetBalance(mk, cat) {
     ? (md.adj[cat] || 0) + sumBucketAdj(mk, cat)
     : (md.adj[cat] || 0);
   const autoNmAdj = (md.nmAdj && md.nmAdj[cat]) || 0;
-  const prevKey = prevMk(mk);
   let total = base + manAdj + autoNmAdj;
   // 積立予算：前月の「残高（支出控除後）」を繰り越す
-  if (CARRYOVER_CATS.has(cat) && D.months[prevKey]) {
-    total += displayBudgetBalance(prevKey, cat);
-  }
+  if (CARRYOVER_CATS.has(cat)) total += carriedBudget(mk, cat);
   // 当月の出金（事業口座への移動等）を差し引く
   total -= withdrawalSum(mk, cat);
   return total;
@@ -2741,19 +2918,9 @@ const NM_ADJ_CATS = new Set(['食料品', 'お小遣い', '日用品']);
 // ※常に再計算（フラグなし）。支出save前に呼ぶことでcloud保存にも含まれる
 // ※ユーザーの手動調整値（md.adj）は上書きしない。自動値は別領域（md.nmAdj）に格納
 function applyNmAdj(mk) {
-  const prevKey = prevMk(mk);
   const md = mdata(mk);
   if (!md.nmAdj) md.nmAdj = {};
-  // 前月の次月振込予定を種別ごとに合計
-  const nmSums = {};
-  if (D.months[prevKey]) {
-    const prevExps = D.months[prevKey].expenses || [];
-    prevExps.forEach(e => {
-      if (e.nmType && NM_ADJ_CATS.has(e.nmType) && e.nmAmt > 0) {
-        nmSums[e.nmType] = (nmSums[e.nmType] || 0) + e.nmAmt;
-      }
-    });
-  }
+  const nmSums = carriedNm(mk); // 前月の次月振込予定（種別ごとの合計）
   // NM_ADJ_CATSの各カテゴリをマイナス値で上書き（nmAmtなければ0にリセット）
   NM_ADJ_CATS.forEach(cat => {
     md.nmAdj[cat] = nmSums[cat] ? -(nmSums[cat]) : 0;
@@ -2779,9 +2946,7 @@ function companyNetForMonth(mk) {
 }
 // 会社口座残高（前月からの繰越累計）
 function companyBalance(mk) {
-  const prev = prevMk(mk);
-  const prevBal = D.months[prev] ? companyBalance(prev) : 0;
-  return prevBal + companyNetForMonth(mk);
+  return carriedCompany(mk) + companyNetForMonth(mk);
 }
 
 function bankBalance(mk) {
@@ -2814,8 +2979,7 @@ function isPrevCreditManual(mk) {
 }
 function effectivePrevCredit(mk) {
   if (isPrevCreditManual(mk)) return D.months[mk].prevCredit || 0;
-  const prev = D.months[prevMk(mk)]; // mdata() だと空の月を作ってしまうため直接参照
-  return prev ? (prev.expenses||[]).filter(e => !e.noCc).reduce((s,e) => s + (e.amount||0), 0) : 0;
+  return carriedCredit(mk);
 }
 function noCcTotal(mk) {
   return (mdata(mk).expenses||[])
@@ -3236,6 +3400,7 @@ function submitCompanySales() {
   const amount = parseFloat(document.getElementById('cs-amount').value)||0;
   if (!date || amount <= 0) { alert('日付と金額を入力してください'); return; }
   const mk = date.slice(0,7);
+  if (blockArchived(mk)) return;
   const md = mdata(mk);
   const obj = {
     date, category: '会社売上', subcategory: subcat,
@@ -3378,6 +3543,7 @@ function submitAnlEntry() {
   const amount = parseFloat(document.getElementById('ae-amount').value) || 0;
   if (!date || amount <= 0) { alert('日付と金額を入力してください'); return; }
   const mk = date.slice(0, 7);
+  if (blockArchived(mk)) return;
   const md = mdata(mk);
   const teki = type === 'expense' ? document.getElementById('ae-teki').value : null;
   const cat1 = document.getElementById('ae-cat1').value;
@@ -3427,6 +3593,7 @@ function submitIncome() {
   const amount   = parseFloat(document.getElementById('inc-amount').value)||0;
   if (!date || !category || amount <= 0) { alert('日付・カテゴリ・金額を入力してください'); return; }
   const mk  = date.slice(0,7);
+  if (blockArchived(mk)) return;
   const md  = mdata(mk);
   const obj = {
     date, category,
@@ -3534,6 +3701,7 @@ function submitWithdrawal() {
   const amount = parseFloat(document.getElementById('wd-amount').value)||0;
   if (!date || !cat || amount <= 0) { alert('日付・出金元カテゴリ・金額を入力してください'); return; }
   const mk  = date.slice(0,7);
+  if (blockArchived(mk)) return;
   const md  = mdata(mk);
   const breakdown = BREAKDOWN_CATS.includes(cat) ? (document.getElementById('wd-breakdown').value || '') : '';
   const obj = { date, cat, breakdown, amount, memo: document.getElementById('wd-memo').value.trim() };
@@ -3628,8 +3796,7 @@ function currentMonthWithdrawalForBreakdown(mk, cat, bdName) {
 
 // バケツ残高（当月支出・出金控除後）= 前月バケツ残高 + 当月調整 − 当月支出 − 当月出金
 function bucketDisplayBalance(mk, cat, bdName) {
-  const prevKey = prevMk(mk);
-  const prevDisp = D.months[prevKey] ? bucketDisplayBalance(prevKey, cat, bdName) : 0;
+  const prevDisp = carriedBucket(mk, cat, bdName);
   const curAdj = getBucketAdj(mk, cat, bdName);
   const curSpend = currentMonthSpendForBreakdown(mk, cat, bdName);
   const curWithdraw = currentMonthWithdrawalForBreakdown(mk, cat, bdName);
@@ -3685,6 +3852,7 @@ function deleteBreakdownItem(cat, name) {
   Object.values(D.months || {}).forEach(m => {
     if (m.bucketAdj && m.bucketAdj[cat]) delete m.bucketAdj[cat][name];
   });
+  if (D.archive?.open?.bucket?.[cat]) delete D.archive.open.bucket[cat][name];
   save();
   if (curScreen === 'tokubetsu' || curScreen === 'teki3') renderScreen();
   if (curScreen === 'settings') renderScreen();
@@ -3880,7 +4048,9 @@ function renderBreakdownScreen(cat) {
 //  NAVIGATION
 // ═══════════════════════════════════════════════════
 function navMonth(dir) {
-  curMonth = dir < 0 ? prevMk(curMonth) : nextMk(curMonth);
+  const target = dir < 0 ? prevMk(curMonth) : nextMk(curMonth);
+  if (isArchived(target)) { showSyncToast(`${monthLabel(target)}以前は整理済みです`); return; }
+  curMonth = target;
   generateRecurring(curMonth);
   generateRecurringTeki3(curMonth);
   generateRecurringAnl(curMonth);
@@ -4412,6 +4582,7 @@ function setAnlMode(mode) {
   renderAnalytics();
 }
 function navYear(dir) {
+  if (isArchived(`${curYear + dir}-12`)) { showSyncToast(`${curYear + dir}年以前は整理済みです`); return; }
   curYear += dir;
   renderAnalytics();
 }
@@ -5156,6 +5327,7 @@ function collectDetailRecords(mk, filterFn) {
 // ═══════════════════════════════════════════════════
 function renderSummary() {
   document.getElementById('sum-month').textContent = monthLabel(curMonth);
+  renderArchiveNotice();
   refreshBankDisplay();
   document.getElementById('total-val').textContent = yen(totalExpenses(curMonth));
   document.getElementById('credit-total-val').textContent = yen(creditTotal(curMonth));
@@ -5171,7 +5343,6 @@ function renderSummary() {
   const grid = document.getElementById('budget-grid');
   grid.innerHTML = '';
   const md = mdata(curMonth);
-  const sumPrevKey = prevMk(curMonth);
   SUMMARY_TILE_CATS.forEach(cat => {
     const base = D.settings.budgets[cat]||0;
     const adj    = (md.adj  ||{})[cat]||0;
@@ -5186,7 +5357,7 @@ function renderSummary() {
     const adjLabel = (!isCarryover && totalAdj !== 0) ? ` (調整${totalAdj>0?'+':''}${yenSigned(totalAdj)})` : '';
     let detailText;
     if (isCarryover) {
-      const prevBal = D.months[sumPrevKey] ? displayBudgetBalance(sumPrevKey, cat) : 0;
+      const prevBal = carriedBudget(curMonth, cat);
       detailText = `前月繰越: ${yen(prevBal)} ＋ 当月調整: ${yenSigned(totalAdj)}`;
     } else {
       detailText = `予算: ${yen(effectiveBudget)}${adjLabel}`;
@@ -5277,7 +5448,7 @@ function openCompanySalesDetail() {
   const all = mdata(curMonth).incomes || [];
   const list = all.filter(x => x.category === '会社売上').sort((a,b) => a.date.localeCompare(b.date));
   const title = '🏢 会社口座 当月明細';
-  const prevBal = D.months[prevMk(curMonth)] ? companyBalance(prevMk(curMonth)) : 0;
+  const prevBal = carriedCompany(curMonth);
   const income = companyIncomeForMonth(curMonth);
   const withdrawal = companyWithdrawalForMonth(curMonth);
   const balance = companyBalance(curMonth);
@@ -5721,9 +5892,8 @@ function renderSettings() {
              onfocus="unfmtInput(this)"
              onblur="fmtInput(this);saveBudget('${cat}',this.value)">
     </div>`;
-  const prevKey = prevMk(curMonth);
   const carryoverRow = cat => {
-    const prevBal = D.months[prevKey] ? displayBudgetBalance(prevKey, cat) : 0;
+    const prevBal = carriedBudget(curMonth, cat);
     if (BREAKDOWN_CATS.includes(cat)) {
       // 特別費・敵３: 親（前月残高）+ 折りたたみ可能なバケツ別繰越
       const collapsed = isSetCollapsed('carryover', cat);
@@ -5739,7 +5909,7 @@ function renderSettings() {
       if (!collapsed) {
         let bucketSumPrev = 0;
         buckets.forEach(bd => {
-          const bdPrevBal = D.months[prevKey] ? bucketDisplayBalance(prevKey, cat, bd.name) : 0;
+          const bdPrevBal = carriedBucket(curMonth, cat, bd.name);
           bucketSumPrev += bdPrevBal;
           block += `
             <div class="set-row" style="padding-left:24px;">
@@ -5822,6 +5992,7 @@ function renderSettings() {
   // recurring expense
   renderRecList();
   renderDiscardedBackupArea();
+  renderDataSizeArea();
 }
 
 function savePrevCredit(val) {
@@ -6600,7 +6771,7 @@ async function deleteRecAnl() {
 function backfillRecAnl(recId, startMk, endMk) {
   const r = (D.settings.recurringAnl||[]).find(x => x.id === recId);
   if (!r || r.active === false) return;
-  let mk = startMk;
+  let mk = isArchived(startMk) ? archiveStart() : startMk;
   while (mk <= endMk) {
     const [yr, mo] = mk.split('-').map(Number);
     const md = mdata(mk);
@@ -6925,6 +7096,7 @@ function submitExpense() {
   const amount = parseFloat(document.getElementById('f-amount').value)||0;
   if (!date || !name || amount <= 0) { alert('日付・費目・支出額を入力してください'); return; }
   const mk = date.slice(0,7);
+  if (blockArchived(mk)) return;
   const md = mdata(mk);
   const nmType = document.getElementById('f-nm-type').value||null;
   const nmAmt = nmType ? (parseFloat(document.getElementById('f-nm-amt').value)||null) : null;
@@ -7234,8 +7406,10 @@ function downloadJson(obj, prefix) {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    return true;
   } catch(e) {
     alert('エクスポートに失敗しました: ' + e.message);
+    return false;
   }
 }
 
