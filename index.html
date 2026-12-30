@@ -101,6 +101,22 @@
       font-family: inherit;
     }
     .credit-input::placeholder { color: rgba(255,255,255,0.5); }
+    .credit-check {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin-top: 10px; padding: 9px 10px; border-radius: 8px;
+      background: rgba(255,255,255,0.14); font-size: 12px; cursor: pointer;
+    }
+    .cc-row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 0.5px solid var(--sep); }
+    .cc-row-info { flex: 1; min-width: 0; }
+    .cc-row-name { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .cc-row-date { font-size: 11px; color: var(--sub); margin-top: 1px; }
+    .cc-row-amt { font-size: 14px; font-weight: 600; white-space: nowrap; }
+    .cc-btn {
+      border: none; border-radius: 8px; padding: 8px 10px; min-width: 92px;
+      font-size: 12px; font-weight: 600; font-family: inherit; cursor: pointer;
+      background: var(--fill); color: var(--text);
+    }
+    .cc-btn.later { background: rgba(255,149,0,0.18); color: var(--warning); }
 
     /* ── BUDGET GRID ── */
     .section-title {
@@ -994,6 +1010,9 @@
              onfocus="unfmtInput(this)"
              onblur="savePrevCredit(this.value);fmtInput(this)">
     </div>
+    <div class="credit-check" onclick="openCreditCheck()">
+      <span>🧾 カードの請求額と照合</span><span id="credit-check-state"></span>
+    </div>
   </div>
 
   <!-- Totals row -->
@@ -1045,7 +1064,7 @@
     <!-- Date -->
     <div class="fg">
       <label>日付</label>
-      <input class="fi" type="date" id="f-date" onchange="refreshPayTypeOptions()">
+      <input class="fi" type="date" id="f-date" onchange="refreshPayTypeOptions();refreshBillOptions()">
     </div>
     <!-- 費目 -->
     <div class="fg">
@@ -1108,8 +1127,13 @@
     </div>
     <!-- クレカ対象外フラグ -->
     <div class="fg" style="display:flex;align-items:center;gap:10px;padding:4px 0 2px;">
-      <input type="checkbox" id="f-no-cc" style="width:18px;height:18px;cursor:pointer;accent-color:var(--primary);">
+      <input type="checkbox" id="f-no-cc" onchange="refreshBillOptions()" style="width:18px;height:18px;cursor:pointer;accent-color:var(--primary);">
       <label for="f-no-cc" style="font-size:14px;cursor:pointer;color:var(--text);">クレジットカード対象外（銀行引き落とし等）</label>
+    </div>
+    <!-- カードの引落月（通常は翌月。請求がずれたときだけ変える） -->
+    <div class="fg" id="f-bill-wrap">
+      <label>カードの引落月</label>
+      <select class="fs" id="f-bill"></select>
     </div>
     <!-- Satisfaction -->
     <div class="fg">
@@ -2684,6 +2708,7 @@ function todayStr() {
   const n = new Date();
   return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}-${String(n.getDate()).padStart(2,'0')}`;
 }
+function shortMonth(k) { return parseInt(k.split('-')[1]) + '月'; }
 function monthLabel(k) {
   const [y,m] = k.split('-');
   return `${y}年${parseInt(m)}月`;
@@ -2720,8 +2745,8 @@ function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').re
 //  保存範囲（今年と前年の2年分）と、古い月の整理
 // ═══════════════════════════════════════════════════
 // 保存範囲より古い月は丸ごと削除し、その時点の繰越だけを D.archive に残す。
-//  D.archive = { start:'2026-01', at, open:{ budget:{種別:円}, bucket:{種別:{バケツ:円}}, company, credit, nm:{種別:円} } }
-//  start：残っている最初の月。open：start の月に繰り越される金額
+//  D.archive = { start:'2026-01', at, open:{ budget:{種別:円}, bucket:{種別:{バケツ:円}}, company, credit, creditLater:{月:円}, nm:{種別:円} } }
+//  start：残っている最初の月。open：start の月に繰り越される金額（creditLater は、start より後に引き落とされるカード払い）
 const KEEP_YEARS = 2;
 const DOC_LIMIT  = 1048576; // Firestore の1ドキュメントの上限（バイト）
 function retentionStart() { return `${new Date().getFullYear() - (KEEP_YEARS - 1)}-01`; }
@@ -2747,11 +2772,38 @@ function carriedCompany(mk) {
   if (o) return o.company || 0;
   return D.months[prevMk(mk)] ? companyBalance(prevMk(mk)) : 0;
 }
-function carriedCredit(mk) {
-  const o = openingAt(mk);
-  if (o) return o.credit || 0;
-  const prev = D.months[prevMk(mk)];
-  return prev ? (prev.expenses||[]).filter(e => !e.noCc).reduce((s,e) => s + (e.amount||0), 0) : 0;
+// カード払いの引落月。通常は利用月の翌月で、請求がずれた支出だけ e.billMk（'2027-01' など）を持つ
+function billMonth(e, mk) {
+  const normal = nextMk(mk);
+  return e.billMk && e.billMk > normal ? e.billMk : normal;
+}
+function setBillMonth(e, mk, billMk) {
+  if (!e.noCc && billMk && billMk > nextMk(mk)) e.billMk = billMk;
+  else delete e.billMk;
+}
+// before より前の月に使ったカード払いのうち、mk の月初にまだ引き落とされていない金額
+function unpaidCredit(before, mk) {
+  const start = archiveStart(), open = (D.archive && D.archive.open) || {};
+  if (start && mk === start) return open.credit || 0;
+  let sum = start && mk > start ? ((open.creditLater || {})[mk] || 0) : 0;
+  Object.keys(D.months).forEach(k => {
+    if (k >= before) return;
+    (D.months[k].expenses || []).forEach(e => { if (!e.noCc && billMonth(e, k) >= mk) sum += e.amount || 0; });
+  });
+  return sum;
+}
+function carriedCredit(mk) { return unpaidCredit(mk, mk); }
+// 自動計算の前月クレジット支払額の内訳
+//  due：今月の引落／later：来月以降に引き落とされる分／earlier：先々月以前から持ち越してきた分
+function creditBreakdown(mk) {
+  const total = carriedCredit(mk), later = unpaidCredit(mk, nextMk(mk));
+  return { total, later, due: total - later, earlier: openingAt(mk) ? 0 : unpaidCredit(prevMk(mk), mk) };
+}
+// 整理で消す月のうち、start より後の月に引き落とされる分（月初ごとの未払額）
+function creditLaterFrom(start) {
+  const res = {};
+  for (let mk = nextMk(start), v; (v = unpaidCredit(start, mk)) > 0; mk = nextMk(mk)) res[mk] = v;
+  return res;
 }
 function carriedNm(mk) {
   const o = openingAt(mk);
@@ -2766,7 +2818,7 @@ function carriedNm(mk) {
 // 残す月の残高一式（整理の前後で1円も変わっていないことの確認用）
 function balanceSnapshot(fromMk) {
   return JSON.stringify(Object.keys(D.months).filter(mk => mk >= fromMk).sort().map(mk => [
-    mk, bankBalance(mk), companyBalance(mk), effectivePrevCredit(mk),
+    mk, bankBalance(mk), companyBalance(mk), effectivePrevCredit(mk), carriedCredit(mk), unpaidCredit(mk, nextMk(mk)),
     CATS.map(c => [budgetBalance(mk, c), displayBudgetBalance(mk, c)]),
     BREAKDOWN_CATS.map(c => [...getBreakdownItems(c).map(it => bucketDisplayBalance(mk, c, it.name)), unallocatedBreakdownBalance(mk, c)]),
     [...NM_ADJ_CATS].map(c => carriedNm(mk)[c] || 0)
@@ -2785,6 +2837,7 @@ function archiveBefore(start) {
       bucket: Object.fromEntries(BREAKDOWN_CATS.map(c => [c, Object.fromEntries(getBreakdownItems(c).map(it => [it.name, carriedBucket(start, c, it.name)]))])),
       company: carriedCompany(start),
       credit:  carriedCredit(start),
+      creditLater: creditLaterFrom(start),
       nm:      carriedNm(start),
     }
   };
@@ -2971,7 +3024,8 @@ function creditTotal(mk) {
     .reduce((s,e) => s + (e.amount||0), 0);
 }
 
-// 前月クレジット支払額：手入力があればその値、なければ前月のクレジット計を自動採用
+// 前月クレジット支払額：手入力があればその値、なければ月初時点で未払いのカード利用額を自動採用
+// （＝前月のクレジット計。引落月がずれた支出は、引き落とされる月まで含める）
 function isPrevCreditManual(mk) {
   const md = D.months[mk];
   if (!md) return false;
@@ -5420,6 +5474,14 @@ function openBankDetail() {
       <span>${label}</span><span style="font-weight:600;">${yenSigned(val)}</span>
     </div>`;
 
+  const cb = creditBreakdown(curMonth);
+  const creditRows = isPrevCreditManual(curMonth) || !cb.later ? '' : [
+    [`${shortMonth(curMonth)}の引落`, cb.due], [`${shortMonth(nextMk(curMonth))}以降の引落`, cb.later]
+  ].map(([label, val]) => `
+      <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--sub);padding:3px 0;">
+        <span style="padding-left:12px;">└ ${label}</span><span>${yen(val)}</span>
+      </div>`).join('');
+
   let html = `
     <div style="background:var(--fill);border-radius:10px;padding:14px;margin-bottom:14px;">
       ${row('予算残高合計', budgetSum)}
@@ -5429,6 +5491,7 @@ function openBankDetail() {
       ${transferRows}
       <div style="border-top:0.5px solid var(--sep);margin-top:6px;padding-top:6px;"></div>
       ${row('前月クレジット支払額', prevCredit)}
+      ${creditRows}
       ${row('会社口座残高（累計）', companyBal)}
       <div style="border-top:1px solid var(--sep);margin-top:8px;padding-top:8px;display:flex;justify-content:space-between;font-size:16px;font-weight:700;">
         <span>合計（理論値）</span><span>${yenSigned(total)}</span>
@@ -5439,7 +5502,8 @@ function openBankDetail() {
       予算残高合計 ＋ 銀行振込合計 ＋ 前月CC ＋ 会社口座残高（累計）<br><br>
       <div style="font-weight:600;color:var(--text);margin-bottom:4px;">予算残高の構成</div>
       各カテゴリの「基本予算 ＋ 当月調整 ＋ 前月繰越（積立のみ）」の合計。<br>
-      当月の支出は直接控除されず、CC分は来月の「前月クレジット支払額」、非CC分は予算残高の減少として反映されます。
+      当月の支出は直接控除されず、CC分は来月の「前月クレジット支払額」、非CC分は予算残高の減少として反映されます。<br>
+      引落月を遅らせたCC分は、引き落とされる月まで「前月クレジット支払額」に含めます。
     </div>`;
 
   openDetailModal('🏦 楽天銀行残高（理論値）内訳', html);
@@ -5677,10 +5741,98 @@ function refreshBankDisplay() {
   }
   const modeEl = document.getElementById('prev-credit-mode');
   if (modeEl) {
+    const cb = creditBreakdown(curMonth);
     modeEl.innerHTML = isPrevCreditManual(curMonth)
       ? '手入力 ・ <a onclick="resetPrevCredit()" style="text-decoration:underline;cursor:pointer;">自動に戻す</a>'
-      : '前月のクレジット計から自動';
+      : '前月のクレジット計から自動'
+        + (cb.earlier ? `<br>＋ 前月より前の利用 ${yen(cb.earlier)}` : '')
+        + (cb.later ? `<br>うち ${shortMonth(nextMk(curMonth))}以降の引落 ${yen(cb.later)}` : '');
   }
+  const stateEl = document.getElementById('credit-check-state');
+  if (stateEl) {
+    const bill = mdata(curMonth).ccBill;
+    const diff = bill == null ? null : creditBreakdown(curMonth).due - bill;
+    stateEl.textContent = (diff === null ? '' : diff === 0 ? '✅ 一致 ' : `⚠️ 差 ${yenSigned(diff)} `) + '›';
+  }
+}
+
+// ═══════════════════════════════════════════════════
+//  カードの請求額との照合（引落月がずれた支出を選ぶ）
+// ═══════════════════════════════════════════════════
+let _ccCheckAll = false;
+function openCreditCheck() {
+  _ccCheckAll = false;
+  const manual = isPrevCreditManual(curMonth);
+  openDetailModal(`🧾 ${shortMonth(curMonth)}のカード請求額と照合`, `
+    ${manual ? `<div style="font-size:12px;line-height:1.6;color:var(--warning);margin-bottom:10px;">この月の「前月クレジット支払額」は手入力の金額（${yen(effectivePrevCredit(curMonth))}）です。下の内容を理論値に反映するには、サマリーで「自動に戻す」を押してください。</div>` : ''}
+    <div style="background:var(--fill);border-radius:10px;padding:12px 14px;">
+      <div style="display:flex;justify-content:space-between;font-size:14px;padding:4px 0;"><span>アプリの計算（${shortMonth(curMonth)}の引落）</span><span id="cc-due" style="font-weight:600;"></span></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:14px;padding:4px 0;">
+        <span>カードの請求額</span>
+        <input class="fi" type="text" inputmode="numeric" id="cc-bill" placeholder="¥0" style="width:140px;padding:8px 10px;text-align:right;font-weight:600;"
+               value="${mdata(curMonth).ccBill == null ? '' : yen(mdata(curMonth).ccBill)}"
+               onfocus="unfmtInput(this)" oninput="renderCreditCheckSum()" onblur="saveCcBill(this.value);fmtInput(this)">
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:14px;padding:4px 0;"><span>差額</span><span id="cc-diff" style="font-weight:700;"></span></div>
+      <div id="cc-msg" style="font-size:12px;color:var(--sub);line-height:1.6;min-height:58px;margin-top:4px;"></div>
+    </div>
+    <div style="font-size:12px;color:var(--sub);line-height:1.6;margin:14px 0 2px;">明細に載っていない支出は、ボタンを押すと${shortMonth(nextMk(curMonth))}の引落に変わります（もう一度押すと戻ります）。支出の日付や予算は変わりません。</div>
+    <div id="cc-list"></div>`);
+  renderCreditCheckSum();
+  renderCreditCheckList();
+}
+function renderCreditCheckSum() {
+  const due = creditBreakdown(curMonth).due;
+  const raw = document.getElementById('cc-bill').value.trim();
+  const diff = raw === '' ? null : due - parseYen(raw);
+  document.getElementById('cc-due').textContent = yen(due);
+  const diffEl = document.getElementById('cc-diff');
+  diffEl.textContent = diff === null ? '―' : yenSigned(diff);
+  diffEl.style.color = diff === null ? '' : diff === 0 ? 'var(--success)' : 'var(--danger)';
+  document.getElementById('cc-msg').textContent =
+    diff === null ? 'カード明細の請求額を入力すると、差額が出ます。'
+    : diff === 0  ? '✅ 請求額と一致しています。'
+    : diff > 0    ? `あと ${yen(diff)} 分が${shortMonth(curMonth)}の請求に入っていません。下から、明細に載っていない支出を選んでください。`
+    : `請求のほうが ${yen(diff)} 多くなっています。登録していない利用や金額の違いがないか、または${shortMonth(nextMk(curMonth))}の引落にしすぎていないか確認してください。`;
+}
+function renderCreditCheckList() {
+  const recentFrom = `${prevMk(curMonth)}-21`;
+  const rows = [];
+  Object.keys(D.months).forEach(mk => {
+    if (mk >= curMonth) return;
+    (D.months[mk].expenses || []).forEach(e => { if (!e.noCc && billMonth(e, mk) >= curMonth) rows.push({ e, mk, bill: billMonth(e, mk) }); });
+  });
+  rows.sort((a, b) => b.e.date.localeCompare(a.e.date));
+  const main = r => r.e.date >= recentFrom || r.mk < prevMk(curMonth) || r.bill > curMonth;
+  const shown = _ccCheckAll ? rows : rows.filter(main);
+  const rest = rows.length - shown.length;
+  document.getElementById('cc-list').innerHTML = (shown.map(({ e, mk, bill }) => `
+    <div class="cc-row">
+      <div class="cc-row-info">
+        <div class="cc-row-name">${esc(e.name)}</div>
+        <div class="cc-row-date">${parseInt(e.date.slice(5, 7))}/${parseInt(e.date.slice(8))} 利用</div>
+      </div>
+      <div class="cc-row-amt">${yen(e.amount)}</div>
+      <button class="cc-btn ${bill > curMonth ? 'later' : ''}" onclick="toggleBillMonth('${mk}','${e.id}')">${shortMonth(bill)}の引落</button>
+    </div>`).join('') || '<div style="text-align:center;padding:20px;color:var(--sub);font-size:13px;">対象の支出がありません</div>')
+    + (rest ? `<button class="btn btn-s" style="padding:10px;font-size:13px;" onclick="_ccCheckAll=true;renderCreditCheckList()">${shortMonth(prevMk(curMonth))}20日以前の支出も表示（${rest}件）</button>` : '');
+}
+function toggleBillMonth(mk, id) {
+  const e = ((D.months[mk] || {}).expenses || []).find(x => x.id === id);
+  if (!e) return;
+  setBillMonth(e, mk, billMonth(e, mk) > curMonth ? curMonth : nextMk(curMonth));
+  save();
+  renderCreditCheckSum();
+  renderCreditCheckList();
+  refreshBankDisplay();
+}
+function saveCcBill(val) {
+  const raw = String(val || '').trim(), md = mdata(curMonth);
+  const v = raw === '' ? null : parseYen(raw);
+  if (v === (md.ccBill == null ? null : md.ccBill)) return;
+  if (v === null) delete md.ccBill; else md.ccBill = v;
+  save();
+  refreshBankDisplay();
 }
 
 // ═══════════════════════════════════════════════════
@@ -5822,6 +5974,7 @@ function renderList() {
         const tc = tekiClass(e.teki||'敵２');
         const autoBadge = e.auto ? `<span class="auto-badge">自動</span>` : '';
         const noCcBadge = e.noCc ? `<span class="tbadge" style="background:#f0f0f5;color:#636366;">🏦銀行引落</span>` : '';
+        const billBadge = !e.noCc && billMonth(e, curMonth) > nextMk(curMonth) ? `<span class="nm-badge">${shortMonth(billMonth(e, curMonth))}引落</span>` : '';
         const payLabel = e.payType ? `💰 ${e.payType}` : '💳 銀行振込';
         const nmBadge = e.nmType ? `<span class="nm-badge">次月:${e.nmType} ${yen(e.nmAmt||0)}</span>` : '';
         const catLabel = e.category ? (e.subcategory ? `${esc(e.category)}›${esc(e.subcategory)}` : esc(e.category)) : '';
@@ -5840,6 +5993,7 @@ function renderList() {
                 <span class="tbadge ${tc}">${e.teki||'敵２'}</span>
                 ${catBadge}
                 ${noCcBadge}
+                ${billBadge}
                 ${nmBadge}
               </div>
             </div>
@@ -6995,6 +7149,20 @@ function resetForm() {
   document.getElementById('delete-btn').style.display = 'none';
   refreshPayTypeOptions();
   refreshBreakdownSelect();
+  refreshBillOptions('');
+}
+
+// 「カードの引落月」の選択肢を、日付の月に合わせて作り直す（通常＝翌月は空の値）
+function refreshBillOptions(selected) {
+  const sel = document.getElementById('f-bill');
+  const keep = selected !== undefined ? selected : sel.value;
+  const mk = (document.getElementById('f-date').value || '').slice(0,7) || curMonth;
+  const opts = [nextMk(mk)];
+  while (opts.length < 3 || (keep > opts[opts.length - 1] && opts.length < 12)) opts.push(nextMk(opts[opts.length - 1]));
+  sel.innerHTML = opts.map((k, i) =>
+    `<option value="${i ? k : ''}">${monthLabel(k)}（${['翌月・通常', '翌々月'][i] || `${i + 1}か月後`}）</option>`).join('');
+  sel.value = opts.indexOf(keep) > 0 ? keep : '';
+  document.getElementById('f-bill-wrap').style.display = document.getElementById('f-no-cc').checked ? 'none' : '';
 }
 
 function openEdit(id) {
@@ -7022,6 +7190,7 @@ function openEdit(id) {
   document.getElementById('hdr-title').textContent = '支出を編集';
   refreshPayTypeOptions();
   refreshBreakdownSelect(e.breakdown||'');
+  refreshBillOptions(e.billMk||'');
   switchScreen('add');
 }
 
@@ -7101,6 +7270,7 @@ function submitExpense() {
   const md = mdata(mk);
   const nmType = document.getElementById('f-nm-type').value||null;
   const nmAmt = nmType ? (parseFloat(document.getElementById('f-nm-amt').value)||null) : null;
+  const billMk = document.getElementById('f-bill').value;
   const payTypeVal = document.getElementById('f-pay').value;
   const breakdownVal = BREAKDOWN_CATS.includes(payTypeVal)
     ? (document.getElementById('f-breakdown').value || '')
@@ -7131,6 +7301,7 @@ function submitExpense() {
     }
     const oldEntry = foundMd.expenses[foundIdx];
     const newEntry = { ...oldEntry, ...expObj };
+    setBillMonth(newEntry, mk, billMk);
     // 月をまたぐ編集：旧月から削除し、新月に追加
     if (foundMd !== md) {
       foundMd.expenses.splice(foundIdx, 1);
@@ -7139,7 +7310,9 @@ function submitExpense() {
       md.expenses[foundIdx] = newEntry;
     }
   } else {
-    md.expenses.push({ id: uid(), ...expObj });
+    const newEntry = { id: uid(), ...expObj };
+    setBillMonth(newEntry, mk, billMk);
+    md.expenses.push(newEntry);
   }
   // 次月振込予定が変わりうるため、次月のadjを再計算してからsave（cloud保存にも含める）
   applyNmAdj(nextMk(mk));
@@ -7655,9 +7828,17 @@ function processCsv(raw) {
     return;
   }
 
-  const md = mdata(curMonth);
   // 楽天カード対象（CC利用）の支出のみ照合対象。noCc（銀行引落）はカード明細に含まれないため除外
-  const exps = (md.expenses||[]).filter(e => !e.noCc);
+  // 引落月がずれた支出は、引き落とされる月の明細で照合する（翌月以降に回した支出も、明細に載っていれば一致とする）
+  const billMk = nextMk(curMonth);
+  const exps = [];
+  Object.keys(D.months).forEach(k => {
+    if (k > curMonth) return;
+    (D.months[k].expenses||[]).forEach(e => {
+      if (!e.noCc && billMonth(e, k) >= billMk) exps.push({ ...e, _mk: k, _later: billMonth(e, k) > billMk });
+    });
+  });
+  exps.sort((a, b) => a._later - b._later);
 
   // ペアリング（同じ日付・金額を1対1で消費）
   const expMatched = new Array(exps.length).fill(false);
@@ -7671,7 +7852,7 @@ function processCsv(raw) {
       expMatched[ei] = true;
       const exp = exps[ei];
       matchN++;
-      allItems.push({ kind:'match', date:ci.date, name:ci.name, amount:ci.amount, entryName: exp.name||'', expId: exp.id });
+      allItems.push({ kind:'match', date:ci.date, name:ci.name, amount:ci.amount, entryName: (exp.name||'') + (exp._later ? `（引落月は${shortMonth(billMonth(exp, exp._mk))}に設定中）` : ''), expId: exp.id, expMk: exp._mk });
       _lastCsvResult.push({ date:ci.date, name:ci.name, amount:ci.amount, status:'一致', entryName: exp.name||'' });
     } else {
       missN++;
@@ -7680,9 +7861,9 @@ function processCsv(raw) {
     }
   });
   exps.forEach((e, i) => {
-    if (!expMatched[i]) {
+    if (!expMatched[i] && !e._later) {
       extraN++;
-      allItems.push({ kind:'extra', date:e.date, name:e.name||'', amount:e.amount||0, expId: e.id });
+      allItems.push({ kind:'extra', date:e.date, name:e.name||'', amount:e.amount||0, expId: e.id, expMk: e._mk });
       _lastCsvResult.push({ date:e.date, name:e.name||'', amount:e.amount||0, status:'手入力のみ', entryName:'' });
     }
   });
@@ -7692,7 +7873,7 @@ function processCsv(raw) {
   _lastCsvCounts = {
     match:matchN, miss:missN, extra:extraN,
     matchSum: sumBy('match'), missSum: sumBy('miss'), extraSum: sumBy('extra'),
-    csvN: csvItems.length, expN: exps.length
+    csvN: csvItems.length, expN: exps.filter(e => !e._later).length
   };
   _csvFilter = 'all';
   renderCsvResult();
@@ -7733,7 +7914,7 @@ function renderCsvResult() {
   filtered.forEach(x => {
     if (x.kind === 'match') {
       itemsHtml += `
-        <div class="csv-item ok" style="cursor:pointer;" onclick="closeCsvModal();openEdit('${x.expId}')">
+        <div class="csv-item ok" style="cursor:pointer;" onclick="closeCsvModal();curMonth='${x.expMk}';openEdit('${x.expId}')">
           <div class="csv-item-name"><span class="csv-tag tag-ok">一致</span>${esc(x.name)}</div>
           <div class="csv-item-detail">${x.date}　${yen(x.amount)}${x.entryName ? `　→ ${esc(x.entryName)}` : ''}</div>
         </div>`;
@@ -7745,7 +7926,7 @@ function renderCsvResult() {
         </div>`;
     } else { // extra
       itemsHtml += `
-        <div class="csv-item extra" style="cursor:pointer;" onclick="closeCsvModal();openEdit('${x.expId}')">
+        <div class="csv-item extra" style="cursor:pointer;" onclick="closeCsvModal();curMonth='${x.expMk}';openEdit('${x.expId}')">
           <div class="csv-item-name"><span class="csv-tag tag-extra">未照合</span>${esc(x.name)}</div>
           <div class="csv-item-detail">${x.date}　${yen(x.amount)}　<span style="color:var(--sub);">※CSV未掲載</span></div>
         </div>`;
